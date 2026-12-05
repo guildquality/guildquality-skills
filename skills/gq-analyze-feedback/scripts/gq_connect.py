@@ -576,6 +576,8 @@ def _report_summary(calculation, metric, latest_in_period=False):
     else:
         output = {"sent": calculation["sent_count"], "completed": calculation["cohort_completed_count"],
                   "response_rate": calculation["response_rate"]}
+    imported = calculation.get("imported_count")
+    output["imported_count"] = imported if type(imported) is int and imported >= 0 else None
     summary = calculation.get("contact_summary")
     summary = summary if isinstance(summary, dict) else {}
     def count(key):
@@ -674,7 +676,36 @@ def _readout_number(value, signed=False):
     return "+" + text if signed and value > 0 else text
 
 
+def _report_import_note(output):
+    """One plain sentence when a result mixes imported and newly collected feedback.
+
+    Accounts that moved from an earlier system carry that history as imported
+    feedback, so volume can jump or fall around the move for no customer reason.
+    """
+    overall = output.get("overall") or {}
+    imported = overall.get("imported_count")
+    total = overall.get("responses", overall.get("sent", overall.get("completed")))
+    if type(imported) is not int or type(total) is not int or not 0 < imported < total:
+        return None
+    noun = {"nps": "responses", "count": "completed surveys"}.get(output.get("metric"), "surveys")
+    text = (f"{imported} of these {total} {noun} were imported from an earlier system rather than collected by surveys sent from this account.")
+    months = [row["period"] for row in output.get("monthly") or [] if type(row.get("imported_count")) is int and row["imported_count"] > 0]
+    mixed = [row["period"] for row in output.get("monthly") or []
+             if type(row.get("imported_count")) is int and 0 < row["imported_count"] < row.get("responses", row.get("sent", row.get("completed", 0)))]
+    if months:
+        analysis = _report_analysis()
+        text += " Imported feedback runs through " + analysis.business_month(months[-1])
+        text += (", and " + ", ".join(analysis.business_month(month) for month in mixed) + (" mixes" if len(mixed) == 1 else " mix") + " both kinds." if mixed else ".")
+    return text + f" A jump or drop in the number of {noun} around that switch reflects the move between systems, not a change in customers."
+
+
 def _report_readout(output, analysis=None):
+    text = _report_body_readout(output, analysis)
+    note = _report_import_note(output) if output.get("state") == "complete" else None
+    return text + "\n\n" + note if note else text
+
+
+def _report_body_readout(output, analysis=None):
     period = output["period"]
     dates = period["since"] + " to " + period["until"]
     if output.get("state") != "complete":
@@ -774,18 +805,33 @@ def _report_source_readout(output, evidence, analysis):
             text += f"{overall['completed']} of {overall['sent']} have completed responses in their latest recorded results."
         if evidence.get("denominator") == "attempted":
             text += " This includes only surveys with recorded outreach attempts."
-    if evidence.get("import_policy") == "exclude imported surveys":
-        text += " Imported feedback was excluded."
+    imported = overall.get("imported_count")
+    if output["metric"] == "response-rate" and evidence.get("import_policy") == "exclude imported surveys":
+        text += (" Imported surveys are not part of a response rate: they were loaded from an earlier system,"
+                 " not sent from this account, so there is no send for them to answer.")
+    elif evidence.get("import_policy") == "exclude imported surveys":
+        text += " Imported feedback was left out, as requested."
     elif evidence.get("import_policy") == "include imported surveys":
-        text += " Imported feedback was not excluded."
+        if type(imported) is int and imported > 0:
+            text += (f" Imported feedback is included: {imported} of these {'was' if imported == 1 else 'were'}"
+                     " imported from an earlier system.")
+        else:
+            text += " Imported feedback is included; none of these were imported."
     return text
 
 
 def report(filename, metric, since, until, output_dir, *, timezone="America/New_York", question_id=None,
-           by_month=False, observation=None, denominator="sent-status", include_imported=False,
+           by_month=False, observation=None, denominator="sent-status", include_imported=None,
            latest_in_period=False, transport_fn=None):
-    """Retrieve one numeric cohort and calculate exact local periods privately."""
+    """Retrieve one numeric cohort and calculate exact local periods privately.
+
+    Imported feedback counts toward NPS and completed counts unless
+    include_imported=False. Response rate leaves it out unless
+    include_imported=True, because an imported record was never sent here.
+    """
     analysis = _report_analysis()
+    if include_imported is None:
+        include_imported = metric != "response-rate"
     if any(type(value) is not bool for value in (by_month, include_imported, latest_in_period)):
         raise ClientError("Report switches require explicit boolean values.")
     if metric not in ("nps", "count", "response-rate") or (latest_in_period and metric == "response-rate"):
@@ -948,7 +994,11 @@ def main(argv=None):
     reporting.add_argument("--by-month", action="store_true")
     reporting.add_argument("--observation", choices=("current", "period-end"), default=None, help="Response-rate observation; defaults to current results")
     reporting.add_argument("--denominator", choices=("sent-status", "attempted"), default="sent-status")
-    reporting.add_argument("--include-imported", action="store_true")
+    imports = reporting.add_mutually_exclusive_group()
+    imports.add_argument("--exclude-imported", dest="include_imported", action="store_const", const=False, default=None,
+                         help="Leave out imported feedback; NPS and counts include it by default")
+    imports.add_argument("--include-imported", dest="include_imported", action="store_const", const=True,
+                         help="Count imported surveys in a response rate; only for an explicitly declared cohort")
     reporting.add_argument("--latest-in-period", action="store_true")
     reporting.add_argument("--output-dir", type=Path, required=True)
     reporting.add_argument("--details", action="store_true", help="Include computed supporting fields and source metadata in stdout; the default returns the business readout and completion state")

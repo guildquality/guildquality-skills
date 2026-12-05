@@ -57,7 +57,7 @@ python3 "$gq_skill_dir/scripts/gq_connect.py" --profile "$HOME/.config/guildqual
 After successful preflight, use the reporting-only interface, for example:
 
 ```sh
-python3 "$gq_skill_dir/scripts/gq_connect.py" --profile "$HOME/.config/guildquality/customer/connection.json" get '/surveys?questions=1&since=2026-09-01&until=2026-09-30&dateFilter=endedAt&isImported[]=0' --all-pages
+python3 "$gq_skill_dir/scripts/gq_connect.py" --profile "$HOME/.config/guildquality/customer/connection.json" get '/surveys?questions=1&since=2026-09-01&until=2026-09-30&dateFilter=endedAt' --all-pages
 ```
 
 The customer connector exposes setup, status, preflight, and GET reporting; it does not grant action execution. Read [API behavior](api.md) for cohort and pagination constraints. An approved file-only analysis does not need a live connection.

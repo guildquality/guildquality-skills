@@ -227,9 +227,15 @@ def add_record_evidence(result, candidates, timezone, question_id=None):
 
 
 def calculate(rows, metric="nps", question_id=None, since=None, until=None,
-              timezone="America/New_York", complete=False, exclude_imported=True,
+              timezone="America/New_York", complete=False, exclude_imported=None,
               observation="period-end", denominator="sent-status", observed_as_of=None,
               latest_in_period=False):
+    # Imported feedback (history loaded from an earlier system) counts toward
+    # scores, counts and lists, as in the app's reports. A response rate leaves
+    # it out: an imported record was never sent from this account, so it has
+    # no send to answer (the app's response-rate report excludes it too).
+    if exclude_imported is None:
+        exclude_imported = metric == "response-rate"
     if type(exclude_imported) is not bool:
         raise CalculationError("Imported-survey policy must be explicit boolean metadata.")
     if type(latest_in_period) is not bool or (latest_in_period and metric not in ("nps", "count")):
@@ -325,6 +331,7 @@ def calculate(rows, metric="nps", question_id=None, since=None, until=None,
             if observation == "current" or ended_day <= upper:
                 completed.append(row)
         base.update(sent_count=len(cohort), cohort_completed_count=len(completed),
+                    imported_count=sum(row.get("isImported") is True for row in cohort),
                     response_rate=100 * len(completed) / len(cohort) if cohort else None,
                     cohort_source_ids=sorted(r["id"] for r in cohort),
                     completed_source_ids=sorted(r["id"] for r in completed),
@@ -359,11 +366,12 @@ def calculate(rows, metric="nps", question_id=None, since=None, until=None,
         base.update(selection)
     source_id_key = selection_id if latest_in_period else None
     if metric == "count":
-        base.update(completed_count=len(completed), source_ids=sorted((r["id"] for r in completed), key=source_id_key))
+        base.update(completed_count=len(completed), source_ids=sorted((r["id"] for r in completed), key=source_id_key),
+                    imported_count=sum(row.get("isImported") is True for row in completed))
         return add_record_evidence(base, evidence_rows, timezone)
     if question_id is None:
         raise CalculationError("NPS requires the verified recommendation question ID.")
-    values = []
+    values, imported_ids = [], {row["id"] for row in completed if row.get("isImported") is True}
     for row in completed:
         answers = [q for q in row.get("questions", []) if str(q.get("questionId")) == str(question_id)]
         if len(answers) != 1 or answers[0].get("ratingScale") != "0-10":
@@ -380,6 +388,7 @@ def calculate(rows, metric="nps", question_id=None, since=None, until=None,
                 n=len(values), promoters=promoters, passives=len(values)-promoters-detractors,
                 detractors=detractors, source_ids=sorted((i for i, _ in values), key=source_id_key),
                 excluded_completed_count=len(completed)-len(values),
+                imported_count=sum(identifier in imported_ids for identifier, _ in values),
                 question_id=question_id)
     return add_record_evidence(base, evidence_rows, timezone, question_id)
 
@@ -896,21 +905,82 @@ def _index_pending(state, readout):
     return {"state": state, "readout": readout}
 
 
-def calculate_reporting_index(payload, group_by=None):
+EDITION_DEFAULTS = {"guildquality": ("satisfaction_4_plus", 1), "listen360": ("nps", 5)}
+
+
+def _reporting_edition(policy):
+    if policy is None:
+        return None
+    if (type(policy) is not dict or set(policy) != {"edition_id", "display_name", "default_measure", "review_posting_enabled"}
+            or type(policy["edition_id"]) is not str or policy["edition_id"] not in EDITION_DEFAULTS
+            or type(policy["review_posting_enabled"]) is not bool):
+        raise CalculationError("Installed edition policy is invalid; check the installed collection.")
+    _snapshot_text(policy["display_name"], 100, "Installed edition needs its display name.")
+    if policy["default_measure"] != EDITION_DEFAULTS[policy["edition_id"]][0]:
+        raise CalculationError("Installed edition default does not match its declared edition.")
+    return policy["edition_id"]
+
+
+def _installed_reporting_policy(path=None):
+    policy_path = Path(path) if path is not None else Path(__file__).resolve().parents[1] / "references" / "edition.json"
+    if not policy_path.exists():
+        if path is not None:
+            raise CalculationError("Explicit edition policy file is missing.")
+        return None
+    if not policy_path.is_file() or policy_path.stat().st_size > 4096:
+        raise CalculationError("Installed edition policy must be a small readable JSON file.")
+    try:
+        policy = json.loads(policy_path.read_text(), object_pairs_hook=_snapshot_json_pairs,
+                            parse_constant=_snapshot_json_constant)
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise CalculationError("Installed edition policy could not be read; check the installed collection.") from None
+    _reporting_edition(policy)
+    return policy
+
+
+def _reporting_raw_readout(records, definitions):
+    buckets = {}
+    for row in records:
+        for answer in row["raw_ratings"]:
+            key = (answer["question_id"], answer["scale"])
+            bucket = buckets.setdefault(key, {"values": [], "source_ids": []})
+            bucket["values"].append(answer["rating"])
+            bucket["source_ids"].append(row["id"])
+    summaries, text = [], []
+    labels = {"recommendation": "Recommendation rating", "satisfaction": "Satisfaction",
+              "effort": "Customer effort", "rating": "Rating"}
+    for (question_id, scale), bucket in buckets.items():
+        definition = definitions[question_id]
+        n = len(bucket["values"])
+        average = _index_round(Fraction(sum(bucket["values"]), n), 2)
+        summaries.append({"question_id": definition["id"], "scale": scale, "direction": definition["direction"],
+                          "mean": average, "answer_count": n, "source_ids": bucket["source_ids"]})
+        label = definition.get("name", labels[definition["meaning"]])
+        unit = "question response" if n == 1 else "question responses"
+        text.append(f"{label}: {average:.2f} out of {10 if scale == '0-10' else 5}, based on {n} {unit}. "
+                    + ("Lower is better." if definition["direction"] == "lower" else "Higher is better."))
+    return summaries, "\n".join(text) if text else "No eligible ratings are available in this feedback."
+
+
+def calculate_reporting_index(payload, group_by=None, edition_policy=None):
     """Apply an explicitly verified GQ reporting index to an already selected source cohort.
 
     Caller evidence establishes preference, scope, question identity and report aggregation.
     This offline calculation neither discovers account preferences nor verifies those declarations.
     """
-    allowed = {"scope", "complete", "preferences", "aggregation", "questions", "responses"}
+    allowed = {"scope", "complete", "preferences", "aggregation", "questions", "responses", "purpose"}
     if (type(payload) is not dict or set(payload) - allowed
             or not {"scope", "complete", "preferences"} <= set(payload)):
         raise CalculationError("Reporting index needs scope, completeness and explicit preference context.")
     scope = _snapshot_text(payload["scope"], 1000, "Reporting index needs an explicit feedback scope.")
     if type(payload["complete"]) is not bool:
         raise CalculationError("Reporting index completeness must be a boolean.")
+    edition = _reporting_edition(edition_policy)
+    purpose = payload.get("purpose", "overview" if edition is not None else "exact-report")
+    if purpose not in ("overview", "exact-report"):
+        raise CalculationError("Reporting purpose must be overview or exact-report.")
     prefs = payload["preferences"]
-    if type(prefs) is not dict or set(prefs) - {"requested", "report", "company", "report_context", "report_inherits_company"}:
+    if type(prefs) is not dict or set(prefs) - {"requested", "report", "company", "report_context", "report_inherits_company", "brand"}:
         raise CalculationError("Reporting preferences contain unsupported fields.")
     checked = {}
     for origin in ("requested", "report", "company"):
@@ -932,18 +1002,38 @@ def calculate_reporting_index(payload, group_by=None):
         raise CalculationError("A report preference requires a selected report context.")
     if prefs.get("report") is not None and inherited is not None:
         raise CalculationError("A report cannot both override and inherit its reporting index.")
+    brand = prefs.get("brand")
+    actual_brand = None
+    if brand is not None:
+        verified = _index_proof(brand, {"id", "verified", "basis"}, {"id", "verified", "basis"})
+        if type(brand["id"]) is not str or brand["id"] not in EDITION_DEFAULTS:
+            raise CalculationError("Verified brand must be guildquality or listen360.")
+        if verified:
+            actual_brand = brand["id"]
     if "requested" in checked:
         selected = checked["requested"]
-    elif report_context == "selected":
-        selected = checked.get("report") if not inherits_verified else checked.get("company")
-    elif report_context == "none":
-        selected = checked.get("company")
+    elif purpose == "exact-report":
+        selected = (checked.get("report") if not inherits_verified else checked.get("company")) if report_context == "selected" else (checked.get("company") if report_context == "none" else None)
     else:
-        selected = None
-    if selected is None or not selected[2]:
+        report = checked.get("report") if report_context == "selected" else None
+        company = checked.get("company")
+        if report is not None and report[2]:
+            selected = report
+        elif company is not None and company[2]:
+            selected = company
+        elif actual_brand is not None:
+            selected = ("brand_default", {"id": EDITION_DEFAULTS[actual_brand][1], "basis": brand["basis"]}, False)
+        elif edition is not None:
+            selected = ("edition_default", {"id": EDITION_DEFAULTS[edition][1], "basis": "Installed edition policy; not a saved account or report preference."}, False)
+        else:
+            selected = None
+    if selected is None or (selected[0] not in ("brand_default", "edition_default") and not selected[2]):
         return _index_pending("needs_preference", "Which measure do you use in your report: NPS, average rating, or a percentage of positive ratings?")
-    origin, pref, _ = selected
+    origin, pref, preference_verified = selected
     index_id = pref["id"]
+    preference = {"id": index_id, "name": REPORTING_INDEX_NAMES[index_id], "source": origin,
+                  "basis": pref["basis"], "preference_verified": preference_verified,
+                  "is_default": origin in ("brand_default", "edition_default")}
     if not payload["complete"]:
         return _index_pending("incomplete", "I need the rest of the selected feedback before calculating this score.")
     aggregation = payload.get("aggregation")
@@ -979,9 +1069,11 @@ def calculate_reporting_index(payload, group_by=None):
         raise CalculationError("Reporting index needs at most 200 verified source question definitions.")
     questions, canonical = {}, []
     for question in definitions:
-        fields = {"id", "scale", "meaning", "direction", "verified", "basis", "canonical_ltr"}
-        if not _index_proof(question, fields, fields - {"canonical_ltr"}):
+        fields = {"id", "scale", "meaning", "direction", "verified", "basis", "canonical_ltr", "name"}
+        if not _index_proof(question, fields, fields - {"canonical_ltr", "name"}):
             return _index_pending("needs_context", "I need the question wording and rating scale before calculating this measure.")
+        if "name" in question:
+            _snapshot_text(question["name"], 500, "Question name must come from a bounded source label.")
         _snapshot_id(question["id"])
         key = str(question["id"])
         if key in questions:
@@ -1001,12 +1093,16 @@ def calculate_reporting_index(payload, group_by=None):
     if selected_questions is not None and not selected_questions <= questions.keys():
         raise CalculationError("Every selected question needs a verified source definition.")
     active = selected_questions if selected_questions is not None else set(questions)
-    if index_id == 5:
-        if not canonical or canonical[0] not in active:
-            return _index_pending("unavailable", "NPS isn’t available from these questions. It needs the verified Likely to Recommend question; satisfaction and other ratings cannot replace it.")
+    raw_fallback = index_id == 5 and (not canonical or canonical[0] not in active)
+    if raw_fallback and (purpose != "overview" or origin == "requested"):
+        return _index_pending("unavailable", "NPS isn’t available from these questions. It needs the verified Likely to Recommend question; satisfaction and other ratings cannot replace it.")
+    if index_id == 5 and not raw_fallback:
         active = {canonical[0]}
     if index_id in (1, 2, 3, 4) and any(questions[key]["direction"] != "higher" for key in active):
-        return _index_pending("needs_context", "This question’s lower ratings mean a better experience. Which positive-rating rule does your report use for it?")
+        if purpose == "overview" and origin in ("brand_default", "edition_default"):
+            raw_fallback = True
+        else:
+            return _index_pending("needs_context", "This question’s lower ratings mean a better experience. Which positive-rating rule does your report use for it?")
     if type(rows) is not list or len(rows) > SNAPSHOT_MAX_RECORDS:
         raise CalculationError("Reporting responses must be a list of at most 10000 surveys.")
     if group_by is not None and (type(group_by) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", group_by)):
@@ -1027,7 +1123,7 @@ def calculate_reporting_index(payload, group_by=None):
         answer_budget += len(answers)
         if answer_budget > 100000:
             raise CalculationError("Reporting calculation exceeds its 100000-answer budget.")
-        used, ratings = set(), []
+        used, ratings, raw_ratings = set(), [], []
         for answer in answers:
             if (type(answer) is not dict or not {"question_id", "rating"} <= set(answer)
                     or set(answer) - {"question_id", "rating", "scale"}):
@@ -1048,7 +1144,8 @@ def calculate_reporting_index(payload, group_by=None):
                 raise CalculationError("Ratings must be integer source values within their verified scale, or null for no answer.")
             if key in active:
                 ratings.append(REPORTING_STAR_MAP[rating] if low == 0 else rating)
-        item = {"id": row["id"], "ratings": ratings}
+                raw_ratings.append({"question_id": key, "scale": scale, "rating": rating})
+        item = {"id": row["id"], "ratings": ratings, "raw_ratings": raw_ratings}
         if mode == "surveys" and index_id == 6:
             saved = row.get("reporting_value")
             if saved is not None:
@@ -1072,6 +1169,18 @@ def calculate_reporting_index(payload, group_by=None):
             groups.setdefault(group_key, {"value": value, "rows": []})["rows"].append(item)
             if len(groups) > SNAPSHOT_MAX_GROUPS:
                 raise CalculationError("Reporting grouping exceeds the 200-group budget.")
+
+    if raw_fallback:
+        summaries, readout = _reporting_raw_readout(prepared, questions)
+        output = {"state": "raw_ratings", "scope": scope, "index": dict(preference, applied=False),
+                  "purpose": purpose, "raw_ratings": summaries, "readout": readout}
+        if group_by is not None:
+            output["groups"] = []
+            for group in groups.values():
+                values, text = _reporting_raw_readout(group["rows"], questions)
+                output["groups"].append({"group_value": group["value"], "raw_ratings": values})
+                output["readout"] += "\n" + str(group["value"]) + ":\n" + text
+        return output
 
     if needs_survey_values:
         return _index_pending("needs_context", "To match this report’s average rating, please share its saved survey averages or a report export.")
@@ -1115,13 +1224,13 @@ def calculate_reporting_index(payload, group_by=None):
         value = f"{result['value']:.2f}" if index_id == 6 else str(result["value"])
         unit = " out of 5" if index_id == 6 else ("" if index_id == 5 else "%")
         count_unit = result["denominator_unit"] if result["denominator"] != 1 else ("question response" if result["denominator_unit"] == "question responses" else "survey")
-        measure = label.lower() if index_id == 6 else (label if index_id == 5 else "score")
+        measure = label.lower() if index_id == 6 else (label if index_id == 5 else "Satisfaction Index")
         definition = "" if index_id in (5, 6) else f" ({label})"
         text = subject + f"Your {measure} for {scope} was {value}{unit}{definition}, based on {result['denominator']} {count_unit}."
         if index_id == 6 and all(questions[key]["direction"] == "lower" for key in active):
             text += " Lower is better for these questions."
         return text
-    output = {"state": "complete", "scope": scope, "index": {"id": index_id, "name": label, "source": origin, "basis": pref["basis"]},
+    output = {"state": "complete", "scope": scope, "index": preference, "purpose": purpose,
               "aggregation": dict(aggregation), "verification_scope": "Caller-provided source and reporting context; not automatic account preference discovery.",
               "result": summary, "readout": readout(summary)}
     if group_by is not None:
@@ -1134,6 +1243,8 @@ def reporting_index_main(argv):
     parser = argparse.ArgumentParser(description="Apply a verified GuildQuality reporting index to a bounded selected feedback cohort; no API or credentials.", allow_abbrev=False)
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--group-by")
+    parser.add_argument("--edition-policy", type=Path, help="Explicit installed edition policy; normally loaded beside the installed skill")
+    parser.add_argument("--exact-report", action="store_true", help="Require verified saved-report context instead of a starting overview")
     parser.add_argument("--details", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1144,7 +1255,11 @@ def reporting_index_main(argv):
         if len(raw) > SNAPSHOT_MAX_BYTES:
             raise CalculationError("Reporting input byte budget exceeded.")
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_snapshot_json_pairs, parse_constant=_snapshot_json_constant)
-        result = calculate_reporting_index(payload, args.group_by)
+        if args.exact_report:
+            if type(payload) is not dict:
+                raise CalculationError("Reporting input must be a JSON object.")
+            payload = dict(payload, purpose="exact-report")
+        result = calculate_reporting_index(payload, args.group_by, _installed_reporting_policy(args.edition_policy))
         print(json.dumps(result if args.details else {key: result[key] for key in ("state", "readout")}, allow_nan=False))
         return 0
     except CalculationError as error:
@@ -1250,7 +1365,11 @@ def main():
     parser.add_argument("--since", required=True)
     parser.add_argument("--until", required=True)
     parser.add_argument("--timezone", default="America/New_York")
-    parser.add_argument("--include-imported", action="store_true", help="Include imported records only when the declared metric definition requires them")
+    imports = parser.add_mutually_exclusive_group()
+    imports.add_argument("--exclude-imported", dest="exclude_imported", action="store_const", const=True, default=None,
+                         help="Leave out imported records; NPS and counts include them by default, response rate leaves them out")
+    imports.add_argument("--include-imported", dest="exclude_imported", action="store_const", const=False,
+                         help="Include imported records in a response rate only for an explicitly declared cohort; NPS and counts already include them")
     parser.add_argument("--observation", choices=("period-end", "current"), default="period-end", help="Completed by period end, or current status in the supplied records")
     parser.add_argument("--denominator", choices=("sent-status", "attempted"), default="sent-status", help="Sent lifecycle statuses, or surveys with explicit outreach-attempt records (not confirmed delivery)")
     parser.add_argument("--observed-as-of", help="Source observation timestamp; defaults to the retrieval wrapper's retrieved_at for response rates")
@@ -1262,7 +1381,7 @@ def main():
         payload = json.loads(args.input.read_text())
         rows = payload.get("data") if isinstance(payload, dict) else payload
         result = calculate(rows, args.metric, args.question_id, args.since, args.until, args.timezone,
-                           isinstance(payload, dict) and payload.get("pagination_complete") is True, exclude_imported=not args.include_imported,
+                           isinstance(payload, dict) and payload.get("pagination_complete") is True, exclude_imported=args.exclude_imported,
                            observation=args.observation, denominator=args.denominator,
                            observed_as_of=args.observed_as_of or (payload.get("retrieved_at") if args.metric == "response-rate" and isinstance(payload, dict) else None),
                            latest_in_period=args.latest_in_period)
