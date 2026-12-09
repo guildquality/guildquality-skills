@@ -13,7 +13,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 import gq_transport as transport
 from gq_transport import ClientError
-VERSION = '0.3.0-beta.21'
+VERSION = '0.3.0-beta.22'
 READS = {'reviews', 'reports', 'children'}
 SAFE_QUERY = {'since', 'until', 'dateFilter', 'orderBy', 'status', 'reportId', 'questions', 'filterByCompanyIds', 'page', 'contactEmails', 'projectIds', 'contactIds', 'isImported', 'archived', 'attempts'}
 SURVEY_STATUS_GROUPS = {'completed': frozenset({'Completed'}), 'in-progress': frozenset({'In progress'}), 'scheduled': frozenset({'Scheduled'}), 'abandoned': frozenset({'Abandoned'}), 'no-response': frozenset({'Abandoned', 'No response'})}
@@ -183,6 +183,50 @@ def records(payload):
 
 def record_id(row):
     return row.get('id', row.get('reviewId'))
+PAGE_RETRY_PAUSES = (2, 4)
+READ_CHECK_USE = 'Check read_check before using this data. Build an answer or a report only when read_check.complete is true. When it is false, use none of it: say plainly that the service did not return every response just now, and offer to try again.'
+
+def _short_page(payload, expected, number):
+    """True when list page number (1, 2, ...) holds fewer rows than the service's count puts on it: a full page
+    (meta.per_page, 50 by default) before the last, the remainder on the last. expected is the count from the first page;
+    on the first page itself, its own meta.total."""
+    if not isinstance(payload, dict) or not isinstance(payload.get('data'), list):
+        return False
+    meta = payload.get('meta') if isinstance(payload.get('meta'), dict) else {}
+    count = expected
+    if count is None and number == 1 and (type(meta.get('total')) is int):
+        count = meta['total']
+    if type(count) is not int:
+        return False
+    per_page = meta['per_page'] if type(meta.get('per_page')) is int and meta['per_page'] > 0 else 50
+    due = min(per_page, count - (number - 1) * per_page)
+    return due > 0 and len(payload['data']) < due
+
+def read_check(result, query):
+    """The plain statement every paged survey or review list read carries: complete, with expected and received
+    counts, or not complete, with what is missing."""
+    data = result.get('data')
+    received = len(data) if isinstance(data, list) else 0
+    expected = result.get('expected_total')
+    expected = expected if type(expected) is int else None
+    check = {'query': query, 'expected': expected, 'received': received, 'use': READ_CHECK_USE}
+    if result.get('pagination_complete') is True and (not result.get('error')) and (expected is not None) and (received >= expected):
+        arrived = received - expected
+        check.update(complete=True, line=f'Complete: received {received:,} of the {expected:,} records the service counted for this query when the read started' + (f', and {arrived:,} more that arrived while it ran.' if arrived else '.'))
+        return check
+    check['complete'] = False
+    reason = result.get('stop_reason') or 'request_failed'
+    if reason == 'short_read':
+        check['missing'] = expected - received
+        check['line'] = f'Not complete: this query is short by {expected - received:,} (received {received:,} of the {expected:,} records the service counted), even after asking again for each page that came back empty or short. Use none of it.'
+    elif reason == 'count_absent':
+        check['line'] = 'Not complete: the service gave no count for this query, so what was received cannot be checked. Use none of it.'
+    else:
+        due = f' of the {expected:,} the service counted' if expected is not None else ''
+        if expected is not None:
+            check['missing'] = max(expected - received, 0)
+        check['line'] = f"Not complete: the read stopped ({reason.replace('_', ' ')}) after {received:,} records{due}. Use none of it."
+    return check
 
 def owner(row):
     company = row.get('company')
@@ -450,6 +494,9 @@ class Client:
         seen_ids = set()
         start = time.monotonic()
         budget = self.env['limits']
+        counted_read = all_pages and original.path.endswith(('/surveys', '/reviews'))
+        expected = None
+        short_pages = []
         while True:
             if url in seen:
                 result.update(pagination_complete=False, stop_reason='pagination_loop')
@@ -461,6 +508,22 @@ class Client:
             seen.add(url)
             try:
                 payload = self._request('GET', url, timeout=min(remaining, budget['request_timeout']))
+                if counted_read:
+                    number = result['pages_fetched'] + 1
+                    for pause in PAGE_RETRY_PAUSES:
+                        if not _short_page(payload, expected, number):
+                            break
+                        time.sleep(pause)
+                        result['page_retries'] = result.get('page_retries', 0) + 1
+                        left = budget['max_seconds'] - (time.monotonic() - start)
+                        payload = self._request('GET', url, timeout=max(1, min(left, budget['request_timeout'])))
+                    if _short_page(payload, expected, number):
+                        short_pages.append(number)
+                    if number == 1 and isinstance(payload, dict):
+                        meta = payload.get('meta')
+                        total = meta.get('total') if isinstance(meta, dict) else None
+                        if type(total) is int and total >= 0:
+                            expected = total
                 if original.path.endswith('/children'):
                     (nodes, node_ids, missing_children) = self.check_rows(url, payload)
                     result.update(data=nodes, source_ids=node_ids, pages_fetched=1, pagination_complete=True, stop_reason='nonpaginated_response', hierarchy_node_count=len(node_ids), nodes_without_children_field=missing_children, hierarchy_basis='API company nodes and returned child links; not verified physical-location roles or a complete account hierarchy')
@@ -485,9 +548,13 @@ class Client:
                     result.update(data=payload, stop_reason='pagination_metadata_absent')
                 break
             ids = [str(record_id(row)) for row in rows if isinstance(row, dict) and record_id(row) is not None]
-            if len(ids) != len(set(ids)) or seen_ids.intersection(ids):
+            repeated = seen_ids.intersection(ids)
+            if len(ids) != len(set(ids)) or (repeated and (not counted_read or len(repeated) == len(ids))):
                 result.update(pagination_complete=False, stop_reason='duplicate_source_ids')
                 break
+            if repeated:
+                rows = [row for row in rows if not (isinstance(row, dict) and str(record_id(row)) in repeated)]
+                result['repeated_rows'] = result.get('repeated_rows', 0) + len(repeated)
             seen_ids.update(ids)
             room = budget['max_rows'] - len(result['data'])
             result['data'].extend(rows[:room])
@@ -519,6 +586,20 @@ class Client:
             except ClientError as error:
                 result.update(stop_reason='unsafe_next_link', error=str(error))
                 break
+        if counted_read and isinstance(result['data'], list):
+            received = len(result['data'])
+            if expected is not None:
+                result.update(expected_total=expected, received_total=received)
+            if short_pages:
+                result['short_pages'] = short_pages
+            if result.get('pagination_complete') is True:
+                if expected is None:
+                    result.update(pagination_complete=False, stop_reason='count_absent', error='The service gave no count for this read, so it cannot be checked or called complete.')
+                elif received < expected:
+                    result.update(pagination_complete=False, stop_reason='short_read', short_by=expected - received, error=f'The service counted {expected:,} records for this read but handed over {received:,}, {expected - received:,} short, even after asking again for each page that came back empty or short. The read is not complete.')
+                elif received > expected:
+                    result['arrived_during_read'] = received - expected
+            result['read_check'] = read_check(result, original.path[len('/company-api/v3'):] + ('?' + original.query if original.query else ''))
         data = result['data']
         if 'hierarchy_node_count' not in result:
             result['source_ids'] = [record_id(r) for r in (data if isinstance(data, list) else records(data)) if isinstance(r, dict) and record_id(r) is not None]

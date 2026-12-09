@@ -400,6 +400,18 @@ def _numeric_survey(row):
     return output
 
 
+def _numeric_read_check(check):
+    """Carry the client's read statement through the projection, checked field by field."""
+    if (not isinstance(check, dict) or type(check.get("complete")) is not bool or not isinstance(check.get("line"), str)
+            or not isinstance(check.get("query"), str) or check.get("use") != api.READ_CHECK_USE
+            or set(check) - {"complete", "line", "query", "use", "expected", "received", "missing"}):
+        raise ClientError("Numeric projection contains an invalid read check.")
+    for key in ("expected", "received", "missing"):
+        if key in check and check[key] is not None and (type(check[key]) is not int or check[key] < 0):
+            raise ClientError("Numeric projection contains an invalid read check.")
+    return dict(check)
+
+
 def numeric_projection(result):
     """Minimize a checked survey result without claiming omitted fields are empty.
 
@@ -459,7 +471,19 @@ def numeric_projection(result):
     if "stop_reason" in result:
         output["stop_reason"] = _numeric_choice(result["stop_reason"], {
             "pagination_loop", "time_budget", "request_failed", "unexpected_page_shape", "pagination_metadata_absent",
-            "duplicate_source_ids", "row_budget", "end_of_pages", "single_page_requested", "retrieval_budget", "unsafe_next_link"})
+            "duplicate_source_ids", "row_budget", "end_of_pages", "single_page_requested", "retrieval_budget", "unsafe_next_link",
+            "short_read", "count_absent"})
+    for key in ("expected_total", "received_total", "short_by", "arrived_during_read", "repeated_rows", "page_retries"):
+        if key in result:
+            if type(result[key]) is not int or result[key] < 0:
+                raise ClientError("Numeric projection contains invalid read check counts.")
+            output[key] = result[key]
+    if "short_pages" in result:
+        if not isinstance(result["short_pages"], list) or any(type(value) is not int or value < 1 for value in result["short_pages"]):
+            raise ClientError("Numeric projection contains invalid read check counts.")
+        output["short_pages"] = list(result["short_pages"])
+    if "read_check" in result:
+        output["read_check"] = _numeric_read_check(result["read_check"])
     if "environment_id" in result:
         if result["environment_id"] != ENVIRONMENT:
             raise ClientError("Numeric projection contains an unexpected profile environment.")
@@ -709,6 +733,13 @@ def _report_body_readout(output, analysis=None):
     period = output["period"]
     dates = period["since"] + " to " + period["until"]
     if output.get("state") != "complete":
+        check = output.get("read_check")
+        if isinstance(check, dict) and check.get("complete") is False:
+            counted, received = check.get("expected"), check.get("received")
+            told = (f" It counted {counted:,} responses but returned {received:,}." if type(counted) is int and type(received) is int
+                    and received < counted else "")
+            return ("The requested report for " + dates + " could not be completed: the service did not return every response "
+                    "just now." + told + " No metrics are reported from partial data; please try again in a few minutes.")
         return "The requested report for " + dates + " could not be completed; no metrics are reported."
     metric, overall = output["metric"], output["overall"]
     if metric == "nps":
@@ -886,10 +917,13 @@ def report(filename, metric, since, until, output_dir, *, timezone="America/New_
             evidence[key] = numeric[key]
     output = {"state": "metrics_withheld", "metric": metric, "period": period,
               "as_of": numeric.get("retrieved_at"), "files": files}
+    if isinstance(numeric.get("read_check"), dict):
+        # The read's own statement (complete, or what is missing) travels with the report and its evidence.
+        output["read_check"] = evidence["read_check"] = numeric["read_check"]
     output["readout"] = _report_readout(output, analysis)
     output["source_readout"] = _report_source_readout(output, evidence, analysis)
     if (numeric.get("pagination_complete") is not True or numeric.get("error")
-            or not isinstance(numeric.get("data"), list)):
+            or not isinstance(numeric.get("data"), list) or (numeric.get("read_check") or {}).get("complete") is False):
         evidence.update(state="metrics_withheld", reason="retrieval_incomplete", readout=output["readout"], source_readout=output["source_readout"])
         output["reason"] = "retrieval_incomplete"
         if numeric.get("error_code") in transport.ERROR_DIAGNOSTICS:
@@ -1019,7 +1053,7 @@ def main(argv=None):
                             observation=args.observation, denominator=args.denominator,
                             include_imported=args.include_imported, latest_in_period=args.latest_in_period)
             if not args.details:
-                result = {key: result[key] for key in ("state", "readout", "reason", "error_code") if key in result}
+                result = {key: result[key] for key in ("state", "readout", "reason", "error_code", "read_check") if key in result}
         else:
             result = get(args.profile, args.path, args.all_pages, projection=args.projection)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

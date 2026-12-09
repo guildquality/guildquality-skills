@@ -97,7 +97,9 @@ python3 scripts/gq_connect.py --profile "$HOME/.config/guildquality/customer/con
 
 The helper returns `pages_fetched`, `pagination_complete`, `stop_reason`, and `data`. Check these and the process exit status. `pagination_complete: null` means no recognized paging metadata; `false` means unfinished paging. Partial data remains available when a later page fails, but is not a complete report.
 
-Public documentation specifies 300 requests/minute per IP. Stay below that shared limit and respect actual `429`/retry guidance; do not parallelize unbounded calls. The helper does not automatically retry. For very large queries, split bounded date windows and deduplicate stable IDs; surveys reject pages above 20,000. Keep an extraction log of filters, pages, failures and coverage, never authorization headers.
+A survey or review list read with `--all-pages` is checked against the service's own count (`meta.total` on its first page) and carries `read_check`: `complete` with the `expected` and `received` counts, or not complete with what is missing (for example `stop_reason: short_read`). A page that comes back empty or short while the count says more is due is asked for again twice, after short pauses; a read still short stops with a non-zero exit. Responses that arrive during the read are accepted and said; fewer than the starting count never are. Check `read_check.complete` before using the data: never build an answer or a report on a read that is not complete; say plainly that the service did not return everything and offer to try again.
+
+Public documentation specifies 300 requests/minute per IP. Stay below that shared limit and respect actual `429`/retry guidance; do not parallelize unbounded calls. The helper does not retry a failed request; it asks again only for a list page that came back empty or short, as described above. For very large queries, split bounded date windows and deduplicate stable IDs; surveys reject pages above 20,000. Keep an extraction log of filters, pages, failures and coverage, never authorization headers.
 
 ## Capability boundaries
 

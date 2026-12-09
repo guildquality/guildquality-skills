@@ -8,9 +8,9 @@ Use your company's approved AI workspace and share only feedback your company al
 
 Use the same complete collection ZIP in ChatGPT or Claude. It includes both skills.
 
-**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.8/listen360-skills.zip)**
+**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.9/listen360-skills.zip)**
 
-See the [release notes](https://github.com/guildquality/guildquality-skills/releases/tag/listen360-v0.1.0-beta.8) for this version.
+See the [release notes](https://github.com/guildquality/guildquality-skills/releases/tag/listen360-v0.1.0-beta.9) for this version.
 
 Upload the ZIP without unpacking it.
 
