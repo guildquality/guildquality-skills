@@ -2,17 +2,17 @@
   "files": {
     "LICENSE": "d33791e4cea4b8cc71eace2e10cbc61ba7f89318ad8e633b03a05d2c3ac5d140",
     "SKILL.md": "31181020c26e9571ea58083a7bfc6e379877c0f88a63301057665363c353b9d5",
-    "references/api.md": "8804cc60d4de54b7906e65c18987b8b5328d3c919324175381ed5859514e5d98",
-    "references/authentication.md": "7a0db082bf74b8b4f0ae14706a618798e9cdd0413740cbf82fdc33b0058e63fd",
-    "references/reviews.md": "341a4b65c381702ee74fb6f05814f90b44d08378837ef77fd69e1bdf05f35e7f",
-    "scripts/gq_api.py": "702fbd9731cfd9dc672f9bf19eb2804b4833053236917fb48ddd11e093c97deb",
-    "scripts/gq_connect.py": "d35863b53a9960e92ae2cb019342dcffe1f8a59bdc38ff4a26ef7e0d2a6249da",
+    "references/api.md": "5ffc6b1f114737ac6a03c04a736c1ae7b9bcdf025b21a794152be606cbb42950",
+    "references/authentication.md": "430d3625e6eb5eae14b7119cae4d19e190954997ceb91b84027463e75a2e2e3f",
+    "references/reviews.md": "fc3dd3c48702c83860af04232671698eff31e7272ea14914f09c0c31ea6422ec",
+    "scripts/gq_api.py": "1c9a0bfbd07b500a1a93cde646438cdd4bcf85a4ff054ec5d889166a606f999c",
+    "scripts/gq_connect.py": "f994dbaf1776efab5616cfa9a9779a45514698d4951eeb1fdddb3ba73413278e",
     "scripts/gq_reviews.py": "ad5ef02749a80ec5e6ca1d78e7ed4d874596091db02e1db7523e160deac62724",
-    "scripts/gq_transport.py": "95f7fa25533e868599396645f275cba8c4b1e4d41d79225cc271b56f3951616a"
+    "scripts/gq_transport.py": "7e2500068de13d20f987fb5b2e7a6c02895e9de18e42b752557de54a874ea224"
   },
   "license": "MIT",
   "license_file": "LICENSE",
   "schema_version": 1,
   "skill": "gq-respond-to-reviews",
-  "version": "0.3.0-beta.22"
+  "version": "0.3.0-beta.23"
 }

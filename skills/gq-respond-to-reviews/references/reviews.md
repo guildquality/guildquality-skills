@@ -40,6 +40,8 @@ python3 scripts/gq_reviews.py --profile /private/path/connection.json get --revi
 
 Review lists use `GET /reviews`, with bounded pagination; exact records use `GET /reviews/{id}`. Date selection is `reviewedAt` by default or explicitly `lastActivityAt`. The helper verifies the saved report marker, allowed company ownership, exact detail ID and complete pages. The requested ID must come from the user's selected source/account, not a guessed ID. It does not infer review ownership from survey-only account bindings.
 
+Every review list carries `read_check`: whether it is `complete`, how many reviews the service counted (`expected`), how many came back (`received`), and a plain `line`. Check it before using the list. When it is not complete, use none of it: say plainly that the service did not return every review just now and offer to try again, and never say which reviews need replies, or that all were checked, from part of a list.
+
 An old review or missing public reply does not establish that the customer is still waiting or that the issue remains unresolved. Describe the experience reported in the source and recommend checking current follow-up status when it is missing. Private follow-up and a public review response are different evidence.
 
 A review's current response may be absent, a text string or the documented object containing `comment`. Unknown shapes block publication; do not assume an unknown response is empty. The response is associated with the GuildQuality review. These endpoints do not establish a posting contract for a pasted Google or Facebook review or a complete case-resolution system.

@@ -1,4 +1,5 @@
 """GuildQuality review-only HTTPS transport with private credentials."""
+EDITION_BRAND = 'GuildQuality'
 import argparse
 import getpass
 from http.client import HTTPException
@@ -16,7 +17,7 @@ BASE_URL = 'https://www.guildquality.com/company-api/v3'
 BASE_PATH = '/company-api/v3/'
 TOKEN_ENV = 'GUILDQUALITY_API_TOKEN'
 FILE_ENV = 'GUILDQUALITY_API_TOKEN_FILE'
-ERROR_DIAGNOSTICS = {'tls_certificate_verification_failed': "TLS certificate verification failed. Check this Python runtime's CA trust configuration; account credentials were not tested.", 'tls_context_configuration_failed': 'Could not configure verified HTTPS trust. Check the explicitly selected CA configuration or the operating system CA bundle; account credentials were not tested.', 'network_request_failed': 'Network request failed or timed out. For writes, outcome is unknown: read back before considering another attempt.', 'authentication_refused': 'Authentication or account access was refused; check the configured token and account permissions.', 'rate_limited': 'Rate limit reached; stop and retry later.', 'redirect_refused': 'Redirect refused; credentials were not forwarded. Verify the API endpoint.', 'http_request_failed': 'HTTP request failed; inspect the approved request and current API documentation.'}
+ERROR_DIAGNOSTICS = {'tls_certificate_verification_failed': "TLS certificate verification failed. Check this Python runtime's CA trust configuration; account credentials were not tested.", 'tls_context_configuration_failed': 'Could not configure verified HTTPS trust. Check the explicitly selected CA configuration or the operating system CA bundle; account credentials were not tested.', 'network_request_failed': 'Network request failed or timed out. For writes, outcome is unknown: read back before considering another attempt.', 'service_did_not_answer': f'{EDITION_BRAND} did not answer this read: no reply after 3 tries (a timeout or a dropped connection). This is a connection problem, not a problem with the account or its key, and nothing was changed. Try again in a few minutes.', 'authentication_refused': f"{EDITION_BRAND} refused this request: the key or the account's access was not accepted. Check the configured token and account permissions.", 'rate_limited': f'{EDITION_BRAND} refused this request for now: rate limit reached; stop and retry later.', 'redirect_refused': 'Redirect refused; credentials were not forwarded. Verify the API endpoint.', 'http_request_failed': f'{EDITION_BRAND} answered with an error; inspect the approved request and current API documentation.', 'account_filter_not_applied': 'The account check before this read failed: a survey count for an account number that is not this account came back with surveys, so the service may not be limiting reads to this account just now. Nothing from this request was used. Try again later; if it keeps happening, ask support to confirm the account and send the one-time account confirmation file.', 'company_below_account': 'A company is now listed below this account, so its survey responses can no longer be matched to the account the way setup matched them. Nothing from this request was used. Reconnect: run setup again with a new profile folder, then use the new profile.', 'company_outside_connection': 'Feedback came back from a company that was not part of this account when it was connected, such as a location added since. Nothing from this request was used. Reconnect to include it: run setup again with a new profile folder, then use the new profile.'}
 
 class ClientError(Exception):
     """A safe local diagnostic; only predefined codes may cross CLI boundaries."""
@@ -68,7 +69,7 @@ def safe_url(value, current=None, base_url=BASE_URL):
     except ValueError:
         raise ClientError('Request refused: malformed URL.') from None
     if parsed.scheme != 'https' or parsed.netloc != origin or parsed.username or parsed.password or parsed.fragment or (not parsed.path.startswith(base_path)):
-        raise ClientError('Request refused: URL must stay on the GuildQuality HTTPS API origin and base path.')
+        raise ClientError(f'Request refused: URL must stay on the {EDITION_BRAND} HTTPS API origin and base path.')
     decoded = parsed.path
     for _ in range(5):
         next_decoded = unquote(decoded)
@@ -130,19 +131,29 @@ def setup_token(filename):
         _private_stat(path.parent.lstat(), directory=True)
         if path.exists() or path.is_symlink():
             raise ClientError('Credential file already exists; setup never overwrites it.')
-        token = _validate_token(getpass.getpass('GuildQuality API token (hidden): '))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 384)
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            os.fchmod(stream.fileno(), 384)
-            stream.write(token + '\n')
+        token = _validate_token(getpass.getpass(f'{EDITION_BRAND} API token (hidden): '))
+        save_token(path, token)
         return {'saved': True, 'next_step': 'Set the environment-specific file_env variable from your environment manifest to this private file path. The key itself is not printed.'}
     except (OSError, EOFError):
         raise ClientError('Could not save the credential privately. No existing file was overwritten.') from None
+
+def save_token(filename, token):
+    """Write an already-entered key to a new private file; never overwrites and never prints it."""
+    path = Path(filename)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 384)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        os.fchmod(stream.fileno(), 384)
+        stream.write(_validate_token(token) + '\n')
 
 class NoRedirect(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise ClientError(ERROR_DIAGNOSTICS['redirect_refused'], code='redirect_refused')
+READ_RETRIES = 2
+READ_RETRY_PAUSES = (2, 4)
+
+class _NoAnswer(Exception):
+    """The request got no answer at all: a timeout or a connection that failed or dropped."""
 
 def request_json(method, url, token, body=None, *, base_url=BASE_URL, timeout=30, max_bytes=4000000):
     url = safe_url(url, base_url=base_url)
@@ -161,6 +172,18 @@ def request_json(method, url, token, body=None, *, base_url=BASE_URL, timeout=30
             raise ClientError('The review transport permits only a specific GuildQuality review response.')
     else:
         raise ClientError('The review transport does not support this method.')
+    tries = 1 + READ_RETRIES if method == 'GET' else 1
+    for attempt in range(tries):
+        try:
+            return _request_once(method, url, token, body, timeout=timeout, max_bytes=max_bytes)
+        except _NoAnswer:
+            if attempt + 1 < tries:
+                time.sleep(READ_RETRY_PAUSES[attempt])
+                continue
+            code = 'service_did_not_answer' if method == 'GET' else 'network_request_failed'
+            raise ClientError(ERROR_DIAGNOSTICS[code], code=code) from None
+
+def _request_once(method, url, token, body, *, timeout, max_bytes):
     data = None if body is None else json.dumps(body, allow_nan=False).encode('utf-8')
     headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'User-Agent': 'guildquality-skills/0.2'}
     if data is not None:
@@ -195,7 +218,8 @@ def request_json(method, url, token, body=None, *, base_url=BASE_URL, timeout=30
     except ssl.SSLCertVerificationError:
         raise ClientError(ERROR_DIAGNOSTICS['tls_certificate_verification_failed'], code='tls_certificate_verification_failed') from None
     except URLError as error:
-        code = 'tls_certificate_verification_failed' if isinstance(error.reason, ssl.SSLCertVerificationError) else 'network_request_failed'
-        raise ClientError(ERROR_DIAGNOSTICS[code], code=code) from None
+        if isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise ClientError(ERROR_DIAGNOSTICS['tls_certificate_verification_failed'], code='tls_certificate_verification_failed') from None
+        raise _NoAnswer() from None
     except (OSError, TimeoutError, HTTPException):
-        raise ClientError(ERROR_DIAGNOSTICS['network_request_failed'], code='network_request_failed') from None
+        raise _NoAnswer() from None

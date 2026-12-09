@@ -10,7 +10,7 @@ Where your chat supports a private account connection, connect GuildQuality for 
 
 Use the same complete collection ZIP in either app. It includes both available skills.
 
-<p><a class="btn btn-primary btn-lg" href="https://github.com/guildquality/guildquality-skills/releases/download/v0.4.0-beta.72/guildquality-skills.zip">Download GuildQuality Skills (beta)</a></p>
+<p><a class="btn btn-primary btn-lg" href="https://github.com/guildquality/guildquality-skills/releases/download/v0.4.0-beta.74/guildquality-skills.zip">Download GuildQuality Skills (beta)</a></p>
 
 Upload the ZIP without unpacking it.
 
@@ -76,6 +76,20 @@ The assistant can suggest useful questions based on your data. You can also try:
 - “Help me prepare a customer experience update for our leadership team.”
 
 Choose a period covered by your feedback. The assistant should back up its findings with scores or comments and explain any gaps that affect your next step. Check those details before making decisions.
+
+#### Ask for a report
+
+Analyze Feedback builds reports to keep, share, or print. Ask for one by name or describe what you need in your own words. You can ask for a leadership brief, a weekly check-in, what is behind a change in your score, a side-by-side comparison of locations, a one-page location briefing, customers to call back, what customers are saying, a team scorecard, a question-by-question scorecard, or a survey response check.
+
+For example:
+
+- “Build our weekly check-in for last week: the score against the week before and our normal range, which locations moved, and the responses I should read.”
+- “List the customers who gave us a low score last week with what they said, so we can check they've been helped and call the ones who haven't.”
+- “Build a one-page briefing for our Quarry Hill manager for last month: how they did against the company, what customers praised, what to fix, and who to follow up with.”
+
+Each report checks its own numbers before you see it. It tells you when there are too few responses to rely on, when recent answers are still coming in, or when GuildQuality did not return all of your feedback. A report on a large account can take several minutes, or up to half an hour with tens of thousands of responses.
+
+To see what a finished report looks like, browse the sample report gallery: [https://guildquality.github.io/guildquality-skills/](https://guildquality.github.io/guildquality-skills/).
 
 To move from a finding to a reply, ask, “Help me respond to those customers.” In ChatGPT or Claude, ask it to use **GuildQuality Respond to Reviews** if it does not choose that skill.
 

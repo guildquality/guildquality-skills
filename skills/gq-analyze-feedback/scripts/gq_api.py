@@ -1,4 +1,5 @@
 """GuildQuality reporting-only client with explicit account grants and bounded reads."""
+EDITION_BRAND = 'GuildQuality'
 import argparse
 import copy
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 import gq_transport as transport
 from gq_transport import ClientError
-VERSION = '0.2.8-beta.75'
+VERSION = '0.2.8-beta.77'
 READS = {'surveys', 'reviews', 'children', 'reports', 'team', 'custom-fields', 'project-user-roles', 'review-summary', 'contacts/opt-in-status'}
 SAFE_QUERY = {'since', 'until', 'dateFilter', 'orderBy', 'status', 'reportId', 'questions', 'filterByCompanyIds', 'page', 'contactEmails', 'projectIds', 'contactIds', 'isImported', 'archived', 'attempts'}
 SURVEY_STATUS_GROUPS = {'completed': frozenset({'Completed'}), 'in-progress': frozenset({'In progress'}), 'scheduled': frozenset({'Scheduled'}), 'abandoned': frozenset({'Abandoned'}), 'no-response': frozenset({'Abandoned', 'No response'})}
@@ -92,6 +93,38 @@ def private_write(path, value, exclusive=True):
         stream.write(serialized)
         stream.flush()
         os.fsync(stream.fileno())
+MAX_SELECTED_COMPANIES = 100
+MAX_ACCOUNT_COMPANIES = 5000
+COMPANY_SCOPE_BASES = ('whole-account', 'selected')
+LEFT_OUT_MAX_SURVEYS = 10
+LEFT_OUT_ONE_IN = 500
+
+def company_scope(env):
+    """Return the setup-recorded company scope, or None for a profile made before scopes were recorded."""
+    scope = env.get('company_scope')
+    if scope is None:
+        return None
+    if not isinstance(scope, dict) or scope.get('basis') not in COMPANY_SCOPE_BASES:
+        raise ClientError('Connection company scope is unrecognized; run setup again with a new profile folder.')
+    ids = env.get('allowed_company_ids')
+    limit = MAX_ACCOUNT_COMPANIES if scope['basis'] == 'whole-account' else MAX_SELECTED_COMPANIES
+    if not isinstance(ids, list) or not ids or len(ids) > limit or (len(set(map(str, ids))) != len(ids)) or any((type(value) is not int or not 0 < value < 10 ** 18 for value in ids)):
+        raise ClientError('Connection company list is invalid; run setup again with a new profile folder.')
+    left_out = scope.get('left_out_surveys', 0)
+    if type(left_out) is not int or not 0 <= left_out <= LEFT_OUT_MAX_SURVEYS:
+        raise ClientError('Connection company scope is unrecognized; run setup again with a new profile folder.')
+    return scope
+
+def left_out_allowance(env):
+    """How many surveys from companies outside a whole-account connection one read may leave out: the count recorded at setup."""
+    scope = company_scope(env)
+    if scope is None or scope['basis'] != 'whole-account':
+        return 0
+    return scope.get('left_out_surveys', 0)
+
+def whole_account(env):
+    scope = company_scope(env)
+    return scope is not None and scope['basis'] == 'whole-account'
 
 def validate_survey_owner_binding(env):
     binding = env.get('survey_owner_binding')
@@ -103,6 +136,37 @@ def validate_survey_owner_binding(env):
     if binding['account_id'] != env.get('account_id') or [str(v) for v in env.get('allowed_company_ids', [])] != [str(binding['account_id'])] or binding['origin'] + '/company-api/v3' != env.get('base_url') or ({'report_id': binding['report_id'], 'report_name': binding['report_name']} != env.get('identity_marker')):
         raise ClientError('Single-account survey binding must match the exact origin, root-only scope and independently bound report marker.')
     return copy.deepcopy(binding)
+SETUP_CHECK_FIELDS = {'schema_version', 'account_id', 'origin', 'account_id_source', 'business_name', 'children_empty', 'visible_surveys', 'account_surveys', 'foreign_ids', 'foreign_results', 'customer_confirmed', 'checked_on'}
+PUBLIC_PROFILE = re.compile('[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?/profile/[A-Za-z0-9._~%-]{1,200}')
+ADMIN_OWNER_BASIS = 'independent administrator account/report binding plus fresh API report match and empty children'
+SETUP_OWNER_BASIS = "setup's own checks (account number, every visible survey counted under it, none under two other numbers) plus fresh API report match, empty children and an other-number count"
+
+def validate_survey_owner_setup_checks(env):
+    """The record of setup's checks, or None. It is used only for the exact one-account scope setup recorded it for."""
+    checks = env.get('survey_owner_setup_checks')
+    if checks is None:
+        return None
+    account = checks.get('account_id') if isinstance(checks, dict) else None
+    foreign = checks.get('foreign_ids') if isinstance(checks, dict) else None
+    if not isinstance(checks, dict) or set(checks) not in (SETUP_CHECK_FIELDS, SETUP_CHECK_FIELDS | {'public_profile'}) or checks['schema_version'] != 1 or (not (checks.get('public_profile') is None or (isinstance(checks['public_profile'], str) and PUBLIC_PROFILE.fullmatch(checks['public_profile'])))) or (type(account) is not int) or (not 0 < account < 10 ** 18) or (checks['account_id_source'] not in ('reviews', 'customer')) or (not (checks['business_name'] is None or (isinstance(checks['business_name'], str) and 0 < len(checks['business_name']) <= 200))) or (checks['children_empty'] is not True) or (checks['customer_confirmed'] is not True) or (type(checks['visible_surveys']) is not int) or (checks['visible_surveys'] <= 0) or (checks['account_surveys'] != checks['visible_surveys']) or (type(checks['account_surveys']) is not int) or (not isinstance(foreign, list)) or (len(foreign) != 2) or (len(set(foreign)) != 2) or any((type(value) is not int or not 0 < value < 10 ** 18 or value == account for value in foreign)) or (not isinstance(checks['foreign_results'], list)) or (len(checks['foreign_results']) != 2) or any((value not in ('none', 'refused') for value in checks['foreign_results'])) or (not isinstance(checks['checked_on'], str)) or (not re.fullmatch('\\d{4}-\\d{2}-\\d{2}', checks['checked_on'])):
+        raise ClientError('The single-account check record in this connection is unrecognized; run setup again with a new profile folder.')
+    if account != env.get('account_id') or [str(v) for v in env.get('allowed_company_ids', [])] != [str(account)] or checks['origin'] + '/company-api/v3' != env.get('base_url'):
+        raise ClientError("The single-account check record must match this connection's exact origin and one-account scope.")
+    return copy.deepcopy(checks)
+
+def survey_owner_basis(env):
+    """How ownerless survey rows are matched to the account: 'administrator' (a confirmation file, which takes precedence),
+    'setup' (setup's own checks), or None (they are not used)."""
+    if env.get('survey_owner_binding') is not None:
+        return 'administrator'
+    if env.get('survey_owner_setup_checks') is not None:
+        return 'setup'
+    return None
+
+def _refused(error):
+    """The service refused a request outright (not a failure to answer): HTTP 400, 403, 404 or 422."""
+    match = re.match('HTTP (\\d{3})\\.', str(error))
+    return match is not None and int(match[1]) in (400, 403, 404, 422)
 
 def load_environment(filename, selected, mode):
     if mode != 'reporting':
@@ -123,10 +187,13 @@ def load_environment(filename, selected, mode):
         raise ClientError('Environment kind and production origin disagree.')
     if mode == 'actions' and (env['kind'] != 'staging' or not env.get('actions_authorized')):
         raise ClientError('Actions require specifically authorized staging records.')
-    for field in ('account_id', 'allowed_company_ids', 'credential', 'identity_marker', 'state_dir'):
+    for field in ('allowed_company_ids', 'credential', 'identity_marker', 'state_dir'):
         if not env.get(field):
             raise ClientError('Environment is missing account, credential, marker, or private-state binding.')
-    if str(env['account_id']) not in [str(v) for v in env['allowed_company_ids']]:
+    if env.get('account_id') is None and company_scope(env) is None:
+        raise ClientError('Environment is missing account, credential, marker, or private-state binding.')
+    company_scope(env)
+    if env.get('account_id') is not None and str(env['account_id']) not in [str(v) for v in env['allowed_company_ids']]:
         raise ClientError('The root account must be included in the explicit account grant.')
     marker = env['identity_marker']
     if set(marker) != {'report_id', 'report_name'} or not all(marker.values()):
@@ -141,6 +208,7 @@ def load_environment(filename, selected, mode):
         if name != selected and other.get('credential') == credential:
             raise ClientError('Each environment requires a distinct credential reference.')
     validate_survey_owner_binding(env)
+    validate_survey_owner_setup_checks(env)
     env['id'] = selected
     defaults = {'max_pages': 20, 'max_rows': 2000, 'max_seconds': 60, 'max_bytes': 4000000, 'request_timeout': 15, 'pace_seconds': 0.25}
     defaults.update(env.get('limits', {}))
@@ -183,7 +251,7 @@ def records(payload):
 
 def record_id(row):
     return row.get('id', row.get('reviewId'))
-PAGE_RETRY_PAUSES = (2, 4)
+PAGE_RETRY_PAUSES = transport.READ_RETRY_PAUSES
 READ_CHECK_USE = 'Check read_check before using this data. Build an answer or a report only when read_check.complete is true. When it is false, use none of it: say plainly that the service did not return every response just now, and offer to try again.'
 
 def _short_page(payload, expected, number):
@@ -206,7 +274,9 @@ def read_check(result, query):
     """The plain statement every paged survey or review list read carries: complete, with expected and received
     counts, or not complete, with what is missing."""
     data = result.get('data')
-    received = len(data) if isinstance(data, list) else 0
+    received = result.get('received_total')
+    if type(received) is not int:
+        received = len(data) if isinstance(data, list) else 0
     expected = result.get('expected_total')
     expected = expected if type(expected) is int else None
     check = {'query': query, 'expected': expected, 'received': received, 'use': READ_CHECK_USE}
@@ -316,6 +386,7 @@ class Client:
         self.transport_fn = transport_fn
         self.verified = False
         self._survey_owner_proof = None
+        self._preflight_reports = None
         self._inferred_survey_ids = set()
         self._bound_credential_hash = None
         self.calls = []
@@ -379,6 +450,9 @@ class Client:
 
     def _request(self, method, url, body=None, timeout=None):
         self.authorize(method, url, body)
+        return self._send(method, url, body, timeout)
+
+    def _send(self, method, url, body=None, timeout=None):
         delay = self.env['limits']['pace_seconds'] - (time.monotonic() - self._last_request)
         if delay > 0:
             time.sleep(delay)
@@ -387,7 +461,7 @@ class Client:
         if self.transport_fn:
             return self.transport_fn(method, url, body)
         token = credential_for(self.env)
-        if self.env.get('survey_owner_binding'):
+        if survey_owner_basis(self.env):
             current_hash = hashlib.sha256(token.encode()).digest()
             if self._bound_credential_hash is not None and self._bound_credential_hash != current_hash:
                 self.verified = False
@@ -411,21 +485,67 @@ class Client:
         self._survey_owner_proof = None
         self._bound_credential_hash = None
         binding = validate_survey_owner_binding(self.env)
+        setup_checks = None if binding else validate_survey_owner_setup_checks(self.env)
         payload = self._request('GET', self.url('/reports'))
+        self._preflight_reports = (self.url('/reports'), payload)
         marker = self.env['identity_marker']
         matches = [r for r in records(payload) if isinstance(r, dict) and str(r.get('id')) == str(marker['report_id']) and (r.get('name') == marker['report_name'])]
         if len(matches) != 1:
             raise ClientError('Account/report identity marker did not match; no task request was made.')
         if binding:
             children = self._request('GET', self.url('/children'))
+            self._preflight_children = (self.url('/children'), children)
             if children != [] and children != {'data': []}:
                 raise ClientError('Single-account survey attribution needs a fresh complete empty children response.')
-            self._survey_owner_proof = {'account_id': binding['account_id'], 'basis': 'independent administrator account/report binding plus fresh API report match and empty children', 'evidence_ref': binding['evidence_ref'], 'verified_by': binding['verified_by'], 'report_id': binding['report_id'], 'report_name': binding['report_name'], 'children_empty_verified': True, 'server_fields_modified': False}
+            self._survey_owner_proof = {'account_id': binding['account_id'], 'matched_by': 'an administrator', 'basis': ADMIN_OWNER_BASIS, 'evidence_ref': binding['evidence_ref'], 'verified_by': binding['verified_by'], 'report_id': binding['report_id'], 'report_name': binding['report_name'], 'children_empty_verified': True, 'server_fields_modified': False}
+        elif setup_checks and 'surveys' in READS:
+            children = self._request('GET', self.url('/children'))
+            self._preflight_children = (self.url('/children'), children)
+            if children != [] and children != {'data': []}:
+                raise ClientError('A company is now listed below this account; survey rows withheld.', code='company_below_account')
+            self._other_number_check(setup_checks)
+            self._survey_owner_proof = {'account_id': setup_checks['account_id'], 'matched_by': "setup's own checks", 'basis': SETUP_OWNER_BASIS, 'account_id_source': setup_checks['account_id_source'], 'report_id': marker['report_id'], 'report_name': marker['report_name'], 'children_empty_verified': True, 'other_number_verified': True, 'server_fields_modified': False}
         self.verified = True
         checked = {'verified': True, 'environment_id': self.env['id'], 'account_id': self.env['account_id'], 'authorization_ref': self.env['authorization_ref'], 'identity_basis': 'operator binding plus exact saved-report marker'}
         if self._survey_owner_proof:
             checked['survey_owner_attribution'] = copy.deepcopy(self._survey_owner_proof)
         return checked
+
+    def _other_number_check(self, setup_checks):
+        """One survey count for a number that is not this account, which must come back empty or be refused: proof that the
+        service still applies the account filter every survey read carries. Only its count is read; its rows are never used.
+        It is the one request that names a company outside the grant, so it is checked here by its exact shape, not by authorize."""
+        other = setup_checks['foreign_ids'][0]
+        if str(other) in {str(v) for v in self.env['allowed_company_ids']}:
+            raise ClientError('The other-number check must use a number outside this connection.')
+        url = self.url('/surveys') + '?' + urlencode([('questions', '0'), ('filterByCompanyIds', str(other))])
+        try:
+            payload = self._send('GET', url)
+        except ClientError as error:
+            if _refused(error):
+                return 'refused'
+            raise
+        meta = payload.get('meta') if isinstance(payload, dict) else None
+        total = meta.get('total') if isinstance(meta, dict) else None
+        if type(total) is not int or total < 0:
+            raise ClientError('The other-number survey count came back without a count; survey rows withheld.')
+        if total != 0:
+            raise ClientError('A survey count for another account number was not empty; survey rows withheld.', code='account_filter_not_applied')
+        return 'none'
+
+    def _without_left_out(self, rows):
+        """Rows minus those plainly owned by a company outside this connection; anything unclear stays for check_rows to judge."""
+        allowed = {str(v) for v in self.env['allowed_company_ids']}
+        kept = []
+        for row in rows:
+            response_owner = owner(row) if isinstance(row, dict) else None
+            explicit = [row['companyId']] if isinstance(row, dict) and 'companyId' in row else []
+            if isinstance(row, dict) and isinstance(row.get('company'), dict) and ('id' in row['company']):
+                explicit.append(row['company']['id'])
+            if response_owner is not None and explicit and (str(response_owner) not in allowed) and all((value is not None and str(value) == str(response_owner) for value in explicit)):
+                continue
+            kept.append(row)
+        return kept
 
     def check_rows(self, path, payload):
         resource = urlsplit(path).path[len('/company-api/v3'):].strip('/').split('/')[0]
@@ -444,6 +564,8 @@ class Client:
                 if isinstance(row, dict) and isinstance(row.get('company'), dict) and ('id' in row['company']):
                     explicit.append(row['company']['id'])
                 if not isinstance(row, dict) or response_owner is None or str(response_owner) not in allowed or any((value is None or str(value) != str(response_owner) for value in explicit)):
+                    if isinstance(row, dict) and response_owner is not None and whole_account(self.env) and all((value is not None and str(value) == str(response_owner) for value in explicit)):
+                        raise ClientError('Response includes a company outside this whole-account connection; rows withheld.', code='company_outside_connection')
                     raise ClientError('Response has an unknown or unauthorized owner; rows withheld.')
                 if resource == 'surveys':
                     normalize_attempts(row, required=params.get('attempts') == '1')
@@ -462,7 +584,15 @@ class Client:
                     if field in params and str((row.get(container) or {}).get('id')) not in params[field]:
                         raise ClientError('Response does not match the selected record cohort; rows withheld.')
         if resource == 'children':
-            return normalize_children(payload, self.env['allowed_company_ids'], self.env['limits']['max_rows'])
+            budget = self.env['limits']['max_rows']
+            if whole_account(self.env):
+                budget = max(budget, len(self.env['allowed_company_ids']))
+            try:
+                return normalize_children(payload, self.env['allowed_company_ids'], budget)
+            except ClientError as error:
+                if whole_account(self.env) and 'outside the explicit grant' in str(error):
+                    raise ClientError(str(error), code='company_outside_connection') from None
+                raise
 
     def _scoped_list_read(self, url):
         """Use the existing explicit grant as a list filter, never token discovery."""
@@ -471,20 +601,34 @@ class Client:
             return (url, {})
         params = query_parameters(parsed.query)
         explicit = 'filterByCompanyIds' in params
+        if not explicit and whole_account(self.env):
+            return (url, {'company_scope_source': 'whole_account', 'connection_company_count': len(self.env['allowed_company_ids'])})
         values = params['filterByCompanyIds'].split(',') if explicit else [str(value) for value in self.env['allowed_company_ids']]
-        if not values or len(values) > 100 or len(values) != len(set(values)) or any((not re.fullmatch('[1-9][0-9]{0,17}', value) for value in values)):
+        if not values or len(values) > MAX_SELECTED_COMPANIES or len(values) != len(set(values)) or any((not re.fullmatch('[1-9][0-9]{0,17}', value) for value in values)):
             raise ClientError('Company scope requires a bounded unique list of positive numeric IDs.')
         if not explicit:
             query = parsed.query + ('&' if parsed.query else '') + urlencode({'filterByCompanyIds': ','.join(values)})
             url = parsed._replace(query=query).geturl()
         return (url, {'applied_company_ids': [int(value) for value in values], 'company_scope_source': 'explicit_filter' if explicit else 'profile_default'})
 
-    def get(self, path, all_pages=False):
+    def get(self, path, all_pages=False, *, same_task=False):
+        """same_task: this read is one more date window of a survey read this client has just checked (the helper's own
+        split of one task into windows). It shares that task's check, as paging does, instead of re-reading the saved
+        reports and company list for every window."""
         self._inferred_survey_ids = set()
         (url, applied_scope) = self._scoped_list_read(self.url(path))
         self.authorize('GET', url)
-        if not self.verified or (self.env.get('survey_owner_binding') and urlsplit(url).path.removeprefix('/company-api/v3/').split('/')[0] == 'surveys'):
+        survey_read = urlsplit(url).path.removeprefix('/company-api/v3/').split('/')[0] == 'surveys'
+        owner_basis = survey_owner_basis(self.env)
+        shares_proof = same_task and self.verified and survey_read and (not owner_basis or self._survey_owner_proof is not None)
+        self._preflight_reports = None
+        (held_children, self._preflight_children) = (getattr(self, '_preflight_children', None), None)
+        if not self.verified or (owner_basis and survey_read and (not shares_proof)):
             self.preflight()
+        reuse = self._preflight_reports
+        children = self._preflight_children or held_children
+        if children is not None and url == children[0]:
+            reuse = children
         task_owner_proof = copy.deepcopy(self._survey_owner_proof)
         original = urlsplit(url)
         original_query = cohort_query(original.query)
@@ -494,6 +638,8 @@ class Client:
         seen_ids = set()
         start = time.monotonic()
         budget = self.env['limits']
+        allowance = left_out_allowance(self.env) if original.path.endswith('/surveys') else 0
+        left_out_ids = set()
         counted_read = all_pages and original.path.endswith(('/surveys', '/reviews'))
         expected = None
         short_pages = []
@@ -507,19 +653,20 @@ class Client:
                 break
             seen.add(url)
             try:
-                payload = self._request('GET', url, timeout=min(remaining, budget['request_timeout']))
+                if reuse is not None and url == reuse[0] and (result['pages_fetched'] == 0):
+                    payload = copy.deepcopy(reuse[1])
+                else:
+                    payload = self._request('GET', url, timeout=min(remaining, budget['request_timeout']))
                 if counted_read:
-                    number = result['pages_fetched'] + 1
                     for pause in PAGE_RETRY_PAUSES:
-                        if not _short_page(payload, expected, number):
+                        if not _short_page(payload, expected, result['pages_fetched'] + 1):
                             break
                         time.sleep(pause)
                         result['page_retries'] = result.get('page_retries', 0) + 1
-                        left = budget['max_seconds'] - (time.monotonic() - start)
-                        payload = self._request('GET', url, timeout=max(1, min(left, budget['request_timeout'])))
-                    if _short_page(payload, expected, number):
-                        short_pages.append(number)
-                    if number == 1 and isinstance(payload, dict):
+                        payload = self._request('GET', url, timeout=min(max(1, budget['max_seconds'] - (time.monotonic() - start)), budget['request_timeout']))
+                    if _short_page(payload, expected, result['pages_fetched'] + 1):
+                        short_pages.append(result['pages_fetched'] + 1)
+                    if isinstance(payload, dict) and isinstance(payload.get('data'), list) and (expected is None) and (result['pages_fetched'] == 0):
                         meta = payload.get('meta')
                         total = meta.get('total') if isinstance(meta, dict) else None
                         if type(total) is int and total >= 0:
@@ -528,6 +675,14 @@ class Client:
                     (nodes, node_ids, missing_children) = self.check_rows(url, payload)
                     result.update(data=nodes, source_ids=node_ids, pages_fetched=1, pagination_complete=True, stop_reason='nonpaginated_response', hierarchy_node_count=len(node_ids), nodes_without_children_field=missing_children, hierarchy_basis='API company nodes and returned child links; not verified physical-location roles or a complete account hierarchy')
                     break
+                if allowance and applied_scope.get('company_scope_source') == 'whole_account' and isinstance(payload, dict) and isinstance(payload.get('data'), list):
+                    kept = self._without_left_out(payload['data'])
+                    kept_ids = {id(row) for row in kept}
+                    left_out_ids.update((str(record_id(row)) for row in payload['data'] if id(row) not in kept_ids and isinstance(row, dict)))
+                    left_out = len(left_out_ids)
+                    if left_out > allowance:
+                        raise ClientError('Response includes a company outside this whole-account connection; rows withheld.', code='company_outside_connection')
+                    payload = dict(payload, data=kept)
                 if isinstance(payload, dict) and (isinstance(payload.get('data'), (dict, list)) or record_id(payload) is not None):
                     self.check_rows(url, payload)
                 elif urlsplit(url).path.endswith(('/surveys', '/reviews')) and (not (isinstance(payload, dict) and isinstance(payload.get('data'), list))):
@@ -561,6 +716,10 @@ class Client:
             if len(rows) > room:
                 result.update(pagination_complete=False, stop_reason='row_budget')
                 break
+            meta = payload.get('meta')
+            total = meta.get('total') if isinstance(meta, dict) else None
+            if result['pages_fetched'] == 1 and type(total) is int and (total >= 0):
+                result['total'] = total
             links = payload.get('links')
             if not isinstance(links, dict) or 'next' not in links:
                 result.update(stop_reason='pagination_metadata_absent')
@@ -571,6 +730,9 @@ class Client:
             result['pagination_complete'] = False
             if not all_pages:
                 result['stop_reason'] = 'single_page_requested'
+                break
+            if result['pages_fetched'] == 1 and 'total' in result and rows and (result['total'] > budget['max_rows'] or -(-result['total'] // len(rows)) > budget['max_pages']):
+                result.update(stop_reason='retrieval_budget', stop_detail=f"This query holds {result['total']} records, more than one read returns (about {min(budget['max_rows'], budget['max_pages'] * len(rows))}). Read it in smaller pieces and combine them by ID: shorter date windows, or for a single day, groups of companies. The connection helper's get does this by itself.")
                 break
             if result['pages_fetched'] >= budget['max_pages'] or len(result['data']) >= budget['max_rows']:
                 result['stop_reason'] = 'retrieval_budget'
@@ -586,8 +748,9 @@ class Client:
             except ClientError as error:
                 result.update(stop_reason='unsafe_next_link', error=str(error))
                 break
+        left_out = len(left_out_ids)
         if counted_read and isinstance(result['data'], list):
-            received = len(result['data'])
+            received = len(result['data']) + left_out
             if expected is not None:
                 result.update(expected_total=expected, received_total=received)
             if short_pages:
@@ -596,9 +759,13 @@ class Client:
                 if expected is None:
                     result.update(pagination_complete=False, stop_reason='count_absent', error='The service gave no count for this read, so it cannot be checked or called complete.')
                 elif received < expected:
-                    result.update(pagination_complete=False, stop_reason='short_read', short_by=expected - received, error=f'The service counted {expected:,} records for this read but handed over {received:,}, {expected - received:,} short, even after asking again for each page that came back empty or short. The read is not complete.')
+                    result.update(pagination_complete=False, stop_reason='short_read', short_by=expected - received, error=f'The service counted {expected:,} records for this read but handed over {received:,}, {expected - received:,} short, even after asking again for any page that came back empty or short. The read is not complete.')
                 elif received > expected:
                     result['arrived_during_read'] = received - expected
+        if left_out:
+            result['left_out_outside_connection'] = left_out
+            result['left_out_note'] = f"{left_out} survey{(' belongs' if left_out == 1 else 's belong')} to a company outside this connection's list and " + ('was' if left_out == 1 else 'were') + ' left out, as recorded when it was set up.'
+        if counted_read and isinstance(result['data'], list):
             result['read_check'] = read_check(result, original.path[len('/company-api/v3'):] + ('?' + original.query if original.query else ''))
         data = result['data']
         if 'hierarchy_node_count' not in result:

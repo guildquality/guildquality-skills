@@ -4,7 +4,7 @@ Use your feedback with your AI assistant to understand trends, find what needs a
 
 **[Get GuildQuality Skills (beta)](USAGE.md#1-install-guildquality-skills)**
 
-**Current release: 0.4.0-beta.72.**
+**Current release: 0.4.0-beta.74.**
 
 One collection ZIP works in **ChatGPT and Claude**. Read [Using GuildQuality Skills](USAGE.md) to install the collection, connect your account, or start with an approved export or a review you paste into chat.
 
@@ -14,7 +14,7 @@ For Gemini, see the [Gemini edition and setup guide](https://github.com/guildqua
 
 For the **New Listen360** platform, use the separate Listen360 collection.
 
-**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.9/listen360-skills.zip)**
+**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.11/listen360-skills.zip)**
 
 [Using Listen360 Skills](listen360/USAGE.md) covers setup, feedback analysis and drafting review replies. The same Listen360 ZIP works in ChatGPT or Claude.
 

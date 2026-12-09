@@ -8,9 +8,9 @@ Use your company's approved AI workspace and share only feedback your company al
 
 Use the same complete collection ZIP in ChatGPT or Claude. It includes both skills.
 
-**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.9/listen360-skills.zip)**
+**[Download Listen360 Skills (beta)](https://github.com/guildquality/guildquality-skills/releases/download/listen360-v0.1.0-beta.11/listen360-skills.zip)**
 
-See the [release notes](https://github.com/guildquality/guildquality-skills/releases/tag/listen360-v0.1.0-beta.9) for this version.
+See the [release notes](https://github.com/guildquality/guildquality-skills/releases/tag/listen360-v0.1.0-beta.11) for this version.
 
 Upload the ZIP without unpacking it.
 
@@ -70,6 +70,20 @@ You can also try:
 - “Help me prepare a customer experience update for our leadership team.”
 
 Choose a period covered by your feedback. Check the scores and comments behind the findings before making decisions. If you need the exact view from a saved report, tell the assistant which report you mean and share its settings if needed.
+
+#### Ask for a report
+
+Analyze Feedback builds reports to keep, share or print. Ask for one by name or describe what you need in your own words. You can ask for a leadership brief, a weekly check-in, what is behind a change in your score, a side-by-side comparison of locations, a one-page location briefing, customers to call back, what customers are saying, a team scorecard, a question-by-question scorecard or a survey response check.
+
+For example:
+
+- “Build our weekly check-in for last week: the score against the week before and our normal range, which locations moved, and the responses I should read.”
+- “List the customers who gave us a low score last week with what they said, so we can check they've been helped and call the ones who haven't.”
+- “Build a one-page briefing for our Quarry Hill manager for last month: how they did against the company, what customers praised, what to fix, and who to follow up with.”
+
+Each report checks its own numbers before you see it. It tells you when there are too few responses to rely on, when recent answers are still coming in, or when Listen360 did not return all of your feedback. A report on a large account can take several minutes, or up to half an hour with tens of thousands of responses.
+
+To see what a finished report looks like, browse the sample report gallery: [https://guildquality.github.io/guildquality-skills/](https://guildquality.github.io/guildquality-skills/).
 
 To move from a finding to a reply, ask, “Help me respond to those customers.” You can ask it to use **Listen360 Respond to Reviews** if it does not choose that skill.
 
