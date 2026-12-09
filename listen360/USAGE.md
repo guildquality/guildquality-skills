@@ -83,7 +83,7 @@ For example:
 
 Each report checks its own numbers before you see it. It tells you when there are too few responses to rely on, when recent answers are still coming in, or when Listen360 did not return all of your feedback. A report on a large account can take several minutes, or up to half an hour with tens of thousands of responses.
 
-To see what a finished report looks like, browse the sample report gallery: [https://guildquality.github.io/guildquality-skills/](https://guildquality.github.io/guildquality-skills/).
+To see what a finished report looks like, browse the sample report gallery: [https://shared.factory.guildquality.com/report-gallery/listen360.html](https://shared.factory.guildquality.com/report-gallery/listen360.html).
 
 To move from a finding to a reply, ask, “Help me respond to those customers.” You can ask it to use **Listen360 Respond to Reviews** if it does not choose that skill.
 
